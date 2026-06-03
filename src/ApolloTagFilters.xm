@@ -71,18 +71,34 @@ static RDKLink *ApolloTagLinkFromCell(id cell) {
     return nil;
 }
 
+// Returns YES when the link's title or self-text contains any configured keyword.
+static BOOL ApolloTagLinkMatchesKeyword(RDKLink *link) {
+    NSArray<NSString *> *keywords = sTagFilterKeywords;
+    if (keywords.count == 0 || !link) return NO;
+    NSString *title = nil, *body = nil;
+    @try { title = link.title; } @catch (__unused id e) {}
+    @try { body = link.selfText; } @catch (__unused id e) {}
+    NSMutableString *haystack = [NSMutableString string];
+    if ([title isKindOfClass:[NSString class]]) [haystack appendString:title];
+    if ([body isKindOfClass:[NSString class]]) { [haystack appendString:@" "]; [haystack appendString:body]; }
+    if (haystack.length == 0) return NO;
+    NSString *lower = haystack.lowercaseString;
+    for (NSString *kw in keywords) {
+        if (kw.length > 0 && [lower containsString:kw]) return YES;
+    }
+    return NO;
+}
+
 // Returns @"hide", @"blur", or @"none" given a link and (optional) subreddit context.
 // Per-subreddit overrides take precedence over global settings on a per-tag basis;
-// mode is also overridable per-sub.
+// mode is also overridable per-sub. Keyword matches blur globally, independent of tags.
 static NSString *ApolloTagFilterDecisionForLink(RDKLink *link) {
     if (!sTagFilterEnabled || !link) return @"none";
-    if (![(id)link respondsToSelector:@selector(isNSFW)] && ![(id)link respondsToSelector:@selector(isSpoiler)]) return @"none";
 
     BOOL isNSFW = NO;
     BOOL isSpoiler = NO;
-    @try { isNSFW = link.isNSFW; } @catch (__unused id e) {}
-    @try { isSpoiler = link.isSpoiler; } @catch (__unused id e) {}
-    if (!isNSFW && !isSpoiler) return @"none";
+    if ([(id)link respondsToSelector:@selector(isNSFW)]) { @try { isNSFW = link.isNSFW; } @catch (__unused id e) {} }
+    if ([(id)link respondsToSelector:@selector(isSpoiler)]) { @try { isSpoiler = link.isSpoiler; } @catch (__unused id e) {} }
 
     NSString *sub = nil;
     @try { sub = link.subreddit; } @catch (__unused id e) {}
@@ -98,8 +114,9 @@ static NSString *ApolloTagFilterDecisionForLink(RDKLink *link) {
         if ([s isKindOfClass:[NSNumber class]]) filterSpoiler = [(NSNumber *)s boolValue];
     }
 
-    BOOL match = (isNSFW && filterNSFW) || (isSpoiler && filterSpoiler);
-    if (!match) return @"none";
+    BOOL tagMatch = (isNSFW && filterNSFW) || (isSpoiler && filterSpoiler);
+    BOOL keywordMatch = ApolloTagLinkMatchesKeyword(link);
+    if (!tagMatch && !keywordMatch) return @"none";
 
     // Hide mode was removed; everything filtered now blurs.
     return @"blur";
@@ -315,6 +332,9 @@ static UILabel *ApolloTagBuildPillForLink(RDKLink *link) {
         bg = [UIColor colorWithRed:0.85 green:0.10 blue:0.10 alpha:0.95];
     } else if (isSpoiler) {
         text = @"SPOILER";
+        bg = [UIColor colorWithWhite:0.35 alpha:0.95];
+    } else if (ApolloTagLinkMatchesKeyword(link)) {
+        text = @"FILTERED";
         bg = [UIColor colorWithWhite:0.35 alpha:0.95];
     } else {
         return nil;

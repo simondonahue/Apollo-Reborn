@@ -104,3 +104,5 @@ extern BOOL sTagFilterSpoiler;
 // Lowercased subreddit name -> dictionary with optional keys:
 //   nsfw (NSNumber BOOL), spoiler (NSNumber BOOL), mode (NSString).
 extern NSDictionary<NSString *, NSDictionary *> *sTagFilterSubredditOverrides;
+// Lowercased keyword strings; a post is filtered when its title or body contains any of them.
+extern NSArray<NSString *> *sTagFilterKeywords;

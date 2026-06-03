@@ -64,6 +64,7 @@ static NSString *const UDKeyTagFilterSpoiler = @"TagFilterSpoiler";        // gl
 //   "mode"    -> NSString       ("hide" | "blur"; overrides global mode)
 // Missing keys fall back to global settings.
 static NSString *const UDKeyTagFilterSubredditOverrides = @"TagFilterSubredditOverrides";
+static NSString *const UDKeyTagFilterKeywords = @"TagFilterKeywords";      // array of keyword strings matched against title/body
 
 // Self-hosted notification backend (forked apollo-backend). Empty disables —
 // the legacy hosts remain in the blocklist and requests are silently dropped.

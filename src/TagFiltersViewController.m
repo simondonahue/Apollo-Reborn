@@ -8,6 +8,7 @@ NSString *const ApolloTagFiltersChangedNotification = @"ApolloTagFiltersChangedN
 
 typedef NS_ENUM(NSInteger, TagFiltersSection) {
     TagFiltersSectionGeneral = 0,    // Enable / Mode / NSFW / Spoiler
+    TagFiltersSectionKeywords,       // Keyword list + "Add Keyword…"
     TagFiltersSectionOverrides,      // Per-subreddit list + "Add Subreddit…"
     TagFiltersSectionCount,
 };
@@ -172,18 +173,30 @@ typedef NS_ENUM(NSInteger, TagFiltersSection) {
     [[NSNotificationCenter defaultCenter] postNotificationName:ApolloTagFiltersChangedNotification object:nil];
 }
 
+- (NSArray<NSString *> *)keywords {
+    return [(sTagFilterKeywords ?: @[]) sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+}
+
+- (void)persistKeywords:(NSArray<NSString *> *)keywords {
+    sTagFilterKeywords = [keywords copy];
+    [[NSUserDefaults standardUserDefaults] setObject:sTagFilterKeywords forKey:UDKeyTagFilterKeywords];
+    [self postChange];
+}
+
 #pragma mark - Section / row counts
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return TagFiltersSectionCount; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == TagFiltersSectionGeneral) return 3;  // Enable / NSFW / Spoiler
+    if (section == TagFiltersSectionKeywords) return [self keywords].count + 1; // + "Add"
     if (section == TagFiltersSectionOverrides) return [self overrideSubreddits].count + 1; // + "Add"
     return 0;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if (section == TagFiltersSectionGeneral) return @"General";
+    if (section == TagFiltersSectionKeywords) return @"Keyword Filters";
     if (section == TagFiltersSectionOverrides) return @"Per-Subreddit Overrides";
     return nil;
 }
@@ -191,6 +204,9 @@ typedef NS_ENUM(NSInteger, TagFiltersSection) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == TagFiltersSectionGeneral) {
         return @"Filtered posts are covered with a frosted blur over the post's title and thumbnail. Tap the blur to confirm and reveal the post. Brand Affiliate is unavailable because Apollo does not store that tag.";
+    }
+    if (section == TagFiltersSectionKeywords) {
+        return @"Posts whose title or body contains any of these keywords are blurred. Matching is case-insensitive.";
     }
     if (section == TagFiltersSectionOverrides) {
         return @"Per-subreddit settings override the global defaults. Add a subreddit to customize behavior for it.";
@@ -221,6 +237,20 @@ typedef NS_ENUM(NSInteger, TagFiltersSection) {
             case 1: return [self switchCellLabel:@"NSFW" on:sTagFilterNSFW enabled:sTagFilterEnabled action:@selector(nsfwChanged:)];
             case 2: return [self switchCellLabel:@"Spoiler" on:sTagFilterSpoiler enabled:sTagFilterEnabled action:@selector(spoilerChanged:)];
         }
+    }
+
+    if (indexPath.section == TagFiltersSectionKeywords) {
+        NSArray<NSString *> *kws = [self keywords];
+        if ((NSUInteger)indexPath.row < kws.count) {
+            UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.textLabel.text = kws[indexPath.row];
+            return cell;
+        }
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.textLabel.text = @"Add Keyword…";
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        return cell;
     }
 
     if (indexPath.section == TagFiltersSectionOverrides) {
@@ -279,6 +309,13 @@ typedef NS_ENUM(NSInteger, TagFiltersSection) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
 
+    if (indexPath.section == TagFiltersSectionKeywords) {
+        if ((NSUInteger)indexPath.row >= [self keywords].count) {
+            [self presentAddKeywordPrompt];
+        }
+        return;
+    }
+
     if (indexPath.section == TagFiltersSectionOverrides) {
         NSArray<NSString *> *subs = [self overrideSubreddits];
         if ((NSUInteger)indexPath.row < subs.count) {
@@ -293,12 +330,26 @@ typedef NS_ENUM(NSInteger, TagFiltersSection) {
 }
 
 - (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == TagFiltersSectionKeywords) {
+        return (NSUInteger)indexPath.row < [self keywords].count;
+    }
     if (indexPath.section != TagFiltersSectionOverrides) return NO;
     return (NSUInteger)indexPath.row < [self overrideSubreddits].count;
 }
 
 - (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
     if (editingStyle != UITableViewCellEditingStyleDelete) return;
+
+    if (indexPath.section == TagFiltersSectionKeywords) {
+        NSArray<NSString *> *kws = [self keywords];
+        if ((NSUInteger)indexPath.row >= kws.count) return;
+        NSMutableArray<NSString *> *updated = [kws mutableCopy];
+        [updated removeObjectAtIndex:indexPath.row];
+        [self persistKeywords:updated];
+        [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+        return;
+    }
+
     NSArray<NSString *> *subs = [self overrideSubreddits];
     if ((NSUInteger)indexPath.row >= subs.count) return;
     NSString *sub = subs[indexPath.row];
@@ -308,6 +359,31 @@ typedef NS_ENUM(NSInteger, TagFiltersSection) {
     [[NSUserDefaults standardUserDefaults] setObject:all forKey:UDKeyTagFilterSubredditOverrides];
     [self postChange];
     [tableView deleteRowsAtIndexPaths:@[indexPath] withRowAnimation:UITableViewRowAnimationAutomatic];
+}
+
+- (void)presentAddKeywordPrompt {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Add Keyword"
+                                                                   message:@"Posts whose title or body contains this text are blurred."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"spoilers";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    __weak UIAlertController *weakAlert = alert;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Add" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        UITextField *tf = weakAlert.textFields.firstObject;
+        NSString *kw = [[tf.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] lowercaseString];
+        if (kw.length == 0) return;
+        NSArray<NSString *> *existing = [self keywords];
+        if ([existing containsObject:kw]) return;
+        NSMutableArray<NSString *> *updated = [existing mutableCopy];
+        [updated addObject:kw];
+        [self persistKeywords:updated];
+        [self.tableView reloadData];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)presentAddSubredditPrompt {

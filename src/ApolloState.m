@@ -48,3 +48,4 @@ NSString *sTagFilterMode = @"blur";
 BOOL sTagFilterNSFW = YES;
 BOOL sTagFilterSpoiler = YES;
 NSDictionary<NSString *, NSDictionary *> *sTagFilterSubredditOverrides = nil;
+NSArray<NSString *> *sTagFilterKeywords = nil;
