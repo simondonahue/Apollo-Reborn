@@ -7,6 +7,8 @@
 #import "ApolloCommon.h"
 #import "ApolloLinkPreviewCache.h"
 #import "ApolloLinkPreviewFetcher.h"
+#import "ApolloMediaAutoplay.h"
+#import "ApolloMediaSave.h"
 #import "ApolloBannedProfile.h"
 #import "ApolloUserProfileCache.h"
 #import "ApolloState.h"
@@ -273,6 +275,26 @@ static UIView *ApolloLPViewForNode(ASDisplayNode *node) {
 static BOOL ApolloLPURLIsHTTP(NSURL *url) {
     NSString *scheme = url.scheme.lowercaseString ?: @"";
     return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
+}
+
+static BOOL ApolloLPURLIsSaveableImage(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]]) return NO;
+    static NSSet *exts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        exts = [NSSet setWithObjects:@"jpg", @"jpeg", @"png", @"gif", @"webp", @"heic", nil];
+    });
+    return [exts containsObject:url.path.pathExtension.lowercaseString];
+}
+
+static BOOL ApolloLPURLIsSaveableVideo(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]]) return NO;
+    static NSSet *exts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        exts = [NSSet setWithObjects:@"mp4", @"mov", @"m4v", @"webm", nil];
+    });
+    return [exts containsObject:url.path.pathExtension.lowercaseString];
 }
 
 static UIViewController *ApolloLPTopViewControllerFromView(UIView *view) {
@@ -768,6 +790,24 @@ static NSString *ApolloLPNormalizedRedditSubreddit(NSString *subreddit) {
         return [[SFSafariViewController alloc] initWithURL:url];
     } actionProvider:^UIMenu *(__unused NSArray<UIMenuElement *> *suggestedActions) {
         __weak UIView *weakView = view;
+        BOOL isVideo = ApolloLPURLIsSaveableVideo(url);
+        BOOL isImage = !isVideo && ApolloLPURLIsSaveableImage(url);
+        BOOL isGIF = isImage && ApolloURLLooksLikeAnimatedGIF(url);
+        UIAction *saveAction = nil;
+        if (isVideo || isImage) {
+            NSString *saveTitle = isVideo ? @"Download Video…" : (isGIF ? @"Save GIF" : @"Save Image");
+            saveAction = [UIAction actionWithTitle:saveTitle
+                                             image:[UIImage systemImageNamed:(isVideo ? @"arrow.down.circle" : @"square.and.arrow.down")]
+                                        identifier:nil
+                                           handler:^(__unused UIAction *action) {
+                UIView *strongView = weakView;
+                if (isVideo) {
+                    ApolloSaveVideoURLToPhotos(url, nil, strongView);
+                } else {
+                    ApolloSaveImageURLToPhotos(url, isGIF, strongView);
+                }
+            }];
+        }
         UIAction *copyAction = [UIAction actionWithTitle:@"Copy Link"
                                                    image:[UIImage systemImageNamed:@"doc.on.doc"]
                                               identifier:nil
@@ -793,7 +833,10 @@ static NSString *ApolloLPNormalizedRedditSubreddit(NSString *subreddit) {
                                                  handler:^(__unused UIAction *action) {
             [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
         }];
-        return [UIMenu menuWithTitle:@"" children:@[copyAction, shareAction, openAction]];
+        NSMutableArray<UIMenuElement *> *children = [NSMutableArray array];
+        if (saveAction) [children addObject:saveAction];
+        [children addObjectsFromArray:@[copyAction, shareAction, openAction]];
+        return [UIMenu menuWithTitle:@"" children:children];
     }];
 }
 

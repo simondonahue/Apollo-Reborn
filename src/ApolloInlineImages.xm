@@ -10,6 +10,7 @@
 #import "ApolloCommon.h"
 #import "ApolloImageChestResolver.h"
 #import "ApolloMediaAutoplay.h"
+#import "ApolloMediaSave.h"
 #import "ApolloState.h"
 #import "Tweak.h"
 
@@ -154,6 +155,8 @@ static char kApolloInlineGIFPendingPolicyBlocksKey; // NSMutableArray<dispatch_b
 static char kApolloInlineGIFGenerationKey;     // NSNumber — bumped on clear/reuse to invalidate async GIF policy blocks
 static char kApolloStackedCardSyncerKey;       // ApolloStackedCardSyncer — keeps the multi-image card peeking behind imageNode
 static char kApolloImageChestItemsKey;         // NSArray<NSDictionary *> direct ImageChest CDN image entries for album pager
+static char kApolloSaveURLKey;                 // NSURL — loaded media bytes URL mirrored on the view for "save" actions
+static char kApolloVideoMediaMetadataKey;      // NSDictionary — host mediaMetadata mirrored on a video node's view for audio remux
 
 static void ApolloApplyInlineGIFPlaybackPolicyWithCover(ASNetworkImageNode *imageNode, UIImage *cover, NSUInteger retryIndex);
 static void ApolloStartInlineGIFPlayback(ASNetworkImageNode *imageNode);
@@ -927,6 +930,7 @@ static CGFloat ApolloAspectRatioFromURL(NSURL *url) {
 @property (nonatomic, strong) UILabel *counterLabel;
 @property (nonatomic, strong) UILabel *loadingLabel;
 @property (nonatomic, strong) UIButton *closeButton;
+@property (nonatomic, strong) UIButton *saveButton;
 @property (nonatomic, strong) NSTimer *autoHideTimer;
 @property (nonatomic) NSInteger imageLoadCompletedCount;
 @property (nonatomic) NSInteger imageLoadTotalCount;
@@ -1061,6 +1065,16 @@ static CGFloat ApolloAspectRatioFromURL(NSURL *url) {
     [self.closeButton addTarget:self action:@selector(apollo_close) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:self.closeButton];
 
+    self.saveButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.saveButton setTitle:@"Save" forState:UIControlStateNormal];
+    self.saveButton.tintColor = UIColor.whiteColor;
+    self.saveButton.titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold];
+    self.saveButton.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+    self.saveButton.layer.cornerRadius = 16.0;
+    self.saveButton.clipsToBounds = YES;
+    [self.saveButton addTarget:self action:@selector(apollo_saveCurrentImage) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:self.saveButton];
+
     UITapGestureRecognizer *tapRecognizer = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(apollo_viewerTapped:)];
     tapRecognizer.numberOfTapsRequired = 1;
     tapRecognizer.cancelsTouchesInView = NO;
@@ -1095,6 +1109,9 @@ static CGFloat ApolloAspectRatioFromURL(NSURL *url) {
     CGFloat safeTop = 16.0;
     if (@available(iOS 11.0, *)) safeTop += self.view.safeAreaInsets.top;
     self.closeButton.frame = CGRectMake(bounds.size.width - 84.0, safeTop, 68.0, 32.0);
+    CGFloat saveLeft = 16.0;
+    if (@available(iOS 11.0, *)) saveLeft += self.view.safeAreaInsets.left;
+    self.saveButton.frame = CGRectMake(saveLeft, safeTop, 72.0, 32.0);
     self.counterLabel.frame = CGRectMake((bounds.size.width - 86.0) * 0.5, safeTop, 86.0, 28.0);
     self.loadingLabel.frame = CGRectMake((bounds.size.width - 132.0) * 0.5, CGRectGetMaxY(self.counterLabel.frame) + 8.0, 132.0, 26.0);
     [self.scrollView setContentOffset:CGPointMake(bounds.size.width * self.initialIndex, 0.0) animated:NO];
@@ -1181,10 +1198,12 @@ static CGFloat ApolloAspectRatioFromURL(NSURL *url) {
 - (void)apollo_setControlsVisible:(BOOL)visible animated:(BOOL)animated reschedule:(BOOL)reschedule {
     self.controlsVisible = visible;
     self.closeButton.userInteractionEnabled = visible;
+    self.saveButton.userInteractionEnabled = visible;
     CGFloat controlsAlpha = visible ? 1.0 : 0.0;
     CGFloat loadingAlpha = (visible && [self apollo_loadingInProgress]) ? 1.0 : 0.0;
     void (^changes)(void) = ^{
         self.closeButton.alpha = controlsAlpha;
+        self.saveButton.alpha = controlsAlpha;
         self.counterLabel.alpha = controlsAlpha;
         self.loadingLabel.alpha = loadingAlpha;
     };
@@ -1258,10 +1277,19 @@ static CGFloat ApolloAspectRatioFromURL(NSURL *url) {
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     UIView *view = touch.view;
     while (view) {
-        if (view == self.closeButton) return NO;
+        if (view == self.closeButton || view == self.saveButton) return NO;
         view = view.superview;
     }
     return YES;
+}
+
+- (void)apollo_saveCurrentImage {
+    if (self.items.count == 0) return;
+    NSInteger index = MAX(0, MIN(self.initialIndex, (NSInteger)self.items.count - 1));
+    NSDictionary *item = self.items[index];
+    NSURL *url = [item[@"url"] isKindOfClass:[NSURL class]] ? item[@"url"] : nil;
+    if (!url) return;
+    ApolloSaveImageURLToPhotos(url, ApolloURLLooksLikeAnimatedGIF(url), self.saveButton);
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
@@ -1422,6 +1450,25 @@ static BOOL ApolloPresentOrResolveImageChestAlbumURL(NSURL *url, UIView *sourceV
                                                    previewProvider:nil
                                                     actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
         __weak UIView *weakView = v;
+        NSURL *imageURL = objc_getAssociatedObject(v, &kApolloImageURLKey);
+        BOOL isVideo = ApolloIsInlineRenderableVideoURL(imageURL);
+        NSURL *saveURL = isVideo ? (imageURL ?: url)
+                                 : (objc_getAssociatedObject(v, &kApolloSaveURLKey) ?: imageURL ?: url);
+        NSDictionary *videoMetadata = objc_getAssociatedObject(v, &kApolloVideoMediaMetadataKey);
+        BOOL isGIF = !isVideo && ([objc_getAssociatedObject(v, &kApolloInlineAnimatedGIFKey) boolValue]
+                                  || ApolloURLLooksLikeAnimatedGIF(saveURL));
+        NSString *saveTitle = isVideo ? @"Download Video…" : (isGIF ? @"Save GIF" : @"Save Image");
+        UIAction *save = [UIAction actionWithTitle:saveTitle
+                                             image:[UIImage systemImageNamed:(isVideo ? @"arrow.down.circle" : @"square.and.arrow.down")]
+                                        identifier:nil
+                                           handler:^(__kindof UIAction *a) {
+            UIView *vv = weakView;
+            if (isVideo) {
+                ApolloSaveVideoURLToPhotos(saveURL, videoMetadata, vv);
+            } else {
+                ApolloSaveImageURLToPhotos(saveURL, isGIF, vv);
+            }
+        }];
         UIAction *copy = [UIAction actionWithTitle:@"Copy Link"
                                               image:[UIImage systemImageNamed:@"doc.on.doc"]
                                           identifier:nil
@@ -1448,7 +1495,7 @@ static BOOL ApolloPresentOrResolveImageChestAlbumURL(NSURL *url, UIView *sourceV
                                              handler:^(__kindof UIAction *a) {
             [UIApplication.sharedApplication openURL:url options:@{} completionHandler:nil];
         }];
-        return [UIMenu menuWithTitle:@"" children:@[copy, share, open]];
+        return [UIMenu menuWithTitle:@"" children:@[save, copy, share, open]];
     }];
 }
 
@@ -1659,8 +1706,13 @@ static void ApolloMirrorImageURLsToLoadedView(ASNetworkImageNode *imageNode) {
     if (!view) return;
     NSURL *tapURL = objc_getAssociatedObject(imageNode, &kApolloImageURLKey) ?: imageNode.URL;
     NSURL *originalURL = objc_getAssociatedObject(imageNode, &kApolloOriginalImageURLKey);
+    NSURL *saveURL = imageNode.URL ?: objc_getAssociatedObject(imageNode, &kApolloImageURLKey);
     if (tapURL) objc_setAssociatedObject(view, &kApolloImageURLKey, tapURL, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (originalURL) objc_setAssociatedObject(view, &kApolloOriginalImageURLKey, originalURL, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (saveURL) objc_setAssociatedObject(view, &kApolloSaveURLKey, saveURL, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if ([objc_getAssociatedObject(imageNode, &kApolloInlineAnimatedGIFKey) boolValue]) {
+        objc_setAssociatedObject(view, &kApolloInlineAnimatedGIFKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
 }
 
 // Record the URL the user actually posted (different from the loaded
@@ -2382,6 +2434,11 @@ static ASNetworkImageNode *ApolloMakeInlineVideoThumbnailNode(NSURL *videoURL,
         if (v && ![objc_getAssociatedObject(img, &kApolloLongPressInstalledKey) boolValue]) {
             NSURL *u = objc_getAssociatedObject(img, &kApolloImageURLKey);
             objc_setAssociatedObject(v, &kApolloImageURLKey, u, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            ASDisplayNode *metaHost = objc_getAssociatedObject(img, &kApolloHostMarkdownNodeKey);
+            NSDictionary *hostMetadata = metaHost ? ApolloMediaMetadataForHost(metaHost) : nil;
+            if (hostMetadata) {
+                objc_setAssociatedObject(v, &kApolloVideoMediaMetadataKey, hostMetadata, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
             UIContextMenuInteraction *menu = [[UIContextMenuInteraction alloc]
                 initWithDelegate:[ApolloInlineImageDispatcher shared]];
             [v addInteraction:menu];
