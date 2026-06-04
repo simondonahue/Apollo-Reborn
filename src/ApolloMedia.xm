@@ -2,6 +2,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <AVKit/AVKit.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <Photos/Photos.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -9,6 +10,7 @@
 #import "ApolloMediaAutoplay.h"
 #import "ApolloState.h"
 #import "ApolloMediaMetadata.h"
+#import "ApolloMediaSave.h"
 #import "ApolloMarkdownToolbarGif.h"
 #import "Tweak.h"
 
@@ -411,6 +413,262 @@ static const NSTimeInterval kApolloGifLoopSeekDedupeWindow = 0.25;
 }
 
 %end
+
+// MARK: - Save Media to Photos
+
+static UIViewController *ApolloSaveTopVCFromView(UIView *v) {
+    UIWindow *window = v.window;
+    if (!window) {
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)scene).windows) {
+                if (w.isKeyWindow) { window = w; break; }
+            }
+            if (window) break;
+        }
+    }
+    UIViewController *vc = window.rootViewController;
+    while (vc.presentedViewController) vc = vc.presentedViewController;
+    return vc;
+}
+
+static void ApolloSaveShowMessage(NSString *title, NSString *message, BOOL isError, UIView *sourceView) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *top = ApolloSaveTopVCFromView(sourceView);
+        if (!top) return;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
+                                                                      message:message
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        if (isError) {
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [top presentViewController:alert animated:YES completion:nil];
+        } else {
+            [top presentViewController:alert animated:YES completion:nil];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [alert dismissViewControllerAnimated:YES completion:nil];
+            });
+        }
+    });
+}
+
+static void ApolloSaveRequestAddAuthorization(void (^completion)(BOOL granted)) {
+    void (^handle)(PHAuthorizationStatus) = ^(PHAuthorizationStatus status) {
+        BOOL granted = (status == PHAuthorizationStatusAuthorized);
+        if (@available(iOS 14.0, *)) {
+            granted = granted || (status == PHAuthorizationStatusLimited);
+        }
+        if (completion) completion(granted);
+    };
+    if (@available(iOS 14.0, *)) {
+        [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:handle];
+    } else {
+        [PHPhotoLibrary requestAuthorization:handle];
+    }
+}
+
+static NSString *ApolloSaveImageExtFromHeader(NSData *head, NSString *fallback) {
+    if (head.length < 4) return fallback;
+    const unsigned char *b = (const unsigned char *)head.bytes;
+    if (head.length >= 6 && b[0] == 'G' && b[1] == 'I' && b[2] == 'F' && b[3] == '8') return @"gif";
+    if (head.length >= 8 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return @"png";
+    if (head.length >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return @"jpg";
+    if (head.length >= 12 && b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F'
+        && b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') return @"webp";
+    return fallback;
+}
+
+static void ApolloSaveDownloadToTempFile(NSURL *url, NSString *ext, BOOL detectImageType, void (^completion)(NSURL *fileURL)) {
+    if (![url isKindOfClass:[NSURL class]]) {
+        if (completion) completion(nil);
+        return;
+    }
+    NSURLSessionDownloadTask *task = [[NSURLSession sharedSession] downloadTaskWithURL:url
+                                                                     completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? ((NSHTTPURLResponse *)response).statusCode : 200;
+        if (error || !location || status < 200 || status >= 300) {
+            if (completion) completion(nil);
+            return;
+        }
+        NSString *useExt = ext.length > 0 ? ext : (url.pathExtension.length > 0 ? url.pathExtension : @"tmp");
+        if (detectImageType) {
+            NSFileHandle *handle = [NSFileHandle fileHandleForReadingFromURL:location error:nil];
+            NSData *head = [handle readDataOfLength:16];
+            [handle closeFile];
+            useExt = ApolloSaveImageExtFromHeader(head, useExt);
+        }
+        NSURL *dest = [[NSURL fileURLWithPath:NSTemporaryDirectory()]
+                       URLByAppendingPathComponent:[[NSUUID UUID].UUIDString stringByAppendingPathExtension:useExt]];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm removeItemAtURL:dest error:nil];
+        NSError *moveErr = nil;
+        if (![fm moveItemAtURL:location toURL:dest error:&moveErr]) {
+            if (completion) completion(nil);
+            return;
+        }
+        if (completion) completion(dest);
+    }];
+    [task resume];
+}
+
+static void ApolloSaveFileToPhotoLibrary(NSURL *fileURL, BOOL isVideo, NSString *successTitle, UIView *sourceView) {
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        if (isVideo) {
+            [PHAssetChangeRequest creationRequestForAssetFromVideoAtFileURL:fileURL];
+        } else {
+            [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:fileURL];
+        }
+    } completionHandler:^(BOOL success, NSError *error) {
+        [[NSFileManager defaultManager] removeItemAtURL:fileURL error:nil];
+        if (success) {
+            ApolloSaveShowMessage(successTitle, nil, NO, sourceView);
+        } else {
+            ApolloLog(@"[SaveMedia] Photos save failed: %@", error.localizedDescription ?: @"unknown");
+            ApolloSaveShowMessage(@"Couldn’t Save", @"This media couldn’t be saved to your Photos library.", YES, sourceView);
+        }
+    }];
+}
+
+static NSURL *ApolloSaveDashURLForVideo(NSURL *videoURL, NSDictionary *mediaMetadata) {
+    if (![mediaMetadata isKindOfClass:[NSDictionary class]] || mediaMetadata.count == 0) return nil;
+    NSString *host = videoURL.host.lowercaseString ?: @"";
+    if (![host isEqualToString:@"reddit.com"] && ![host hasSuffix:@".reddit.com"]) return nil;
+    NSString *path = videoURL.path ?: @"";
+    NSArray<NSString *> *comps = [path componentsSeparatedByString:@"/"];
+    if (comps.count < 6 || ![comps[1] isEqualToString:@"link"] || ![comps[3] isEqualToString:@"video"]) return nil;
+    id entry = mediaMetadata[comps[4]];
+    if (![entry isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *u = [entry[@"dashUrl"] isKindOfClass:[NSString class]] ? entry[@"dashUrl"] : nil;
+    if (u.length == 0) return nil;
+    NSString *decoded = [u stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"];
+    return [NSURL URLWithString:decoded];
+}
+
+static NSURL *ApolloSaveDashRepresentationURL(NSString *xml, NSString *contentType, NSURL *mpdURL) {
+    if (xml.length == 0) return nil;
+    NSRange typeRange = [xml rangeOfString:[NSString stringWithFormat:@"contentType=\"%@\"", contentType]];
+    if (typeRange.location == NSNotFound) return nil;
+    NSRange tail = NSMakeRange(typeRange.location, xml.length - typeRange.location);
+    NSRange endSet = [xml rangeOfString:@"</AdaptationSet>" options:0 range:tail];
+    NSUInteger blockEnd = (endSet.location != NSNotFound) ? NSMaxRange(endSet) : xml.length;
+    NSString *section = [xml substringWithRange:NSMakeRange(typeRange.location, blockEnd - typeRange.location)];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"<BaseURL>([^<]+\\.mp4)</BaseURL>"
+                                                                       options:0 error:nil];
+    NSArray<NSTextCheckingResult *> *matches = [re matchesInString:section options:0 range:NSMakeRange(0, section.length)];
+    if (matches.count == 0) return nil;
+    NSTextCheckingResult *pick = matches.lastObject;
+    if (pick.numberOfRanges < 2) return nil;
+    NSString *relative = [section substringWithRange:[pick rangeAtIndex:1]];
+    return [NSURL URLWithString:relative relativeToURL:mpdURL].absoluteURL;
+}
+
+static void ApolloSaveRedditDashVideo(NSURL *dashURL, UIView *sourceView) {
+    __weak UIView *weakView = sourceView;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:dashURL
+                                                      cachePolicy:NSURLRequestUseProtocolCachePolicy
+                                                  timeoutInterval:15.0];
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:req
+                                                                completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (error || data.length == 0) {
+            ApolloSaveShowMessage(@"Couldn’t Save", @"This video couldn’t be downloaded.", YES, weakView);
+            return;
+        }
+        NSString *xml = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        NSURL *videoTrackURL = ApolloSaveDashRepresentationURL(xml, @"video", dashURL);
+        NSURL *audioTrackURL = ApolloSaveDashRepresentationURL(xml, @"audio", dashURL);
+        if (!videoTrackURL) {
+            ApolloSaveShowMessage(@"Couldn’t Save", @"This video couldn’t be processed.", YES, weakView);
+            return;
+        }
+        ApolloSaveDownloadToTempFile(videoTrackURL, @"mp4", NO, ^(NSURL *videoFile) {
+            if (!videoFile) {
+                ApolloSaveShowMessage(@"Couldn’t Save", @"This video couldn’t be downloaded.", YES, weakView);
+                return;
+            }
+            if (!audioTrackURL) {
+                ApolloSaveFileToPhotoLibrary(videoFile, YES, @"Saved Video", weakView);
+                return;
+            }
+            ApolloSaveDownloadToTempFile(audioTrackURL, @"mp4", NO, ^(NSURL *audioFile) {
+                if (!audioFile) {
+                    ApolloSaveFileToPhotoLibrary(videoFile, YES, @"Saved Video", weakView);
+                    return;
+                }
+                NSString *outPath = [[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID UUID].UUIDString]
+                                     stringByAppendingPathExtension:@"mp4"];
+                NSString *command = [NSString stringWithFormat:@"-y -loglevel info -i '%@' -i '%@' -c copy -movflags +faststart '%@'",
+                                     videoFile.path, audioFile.path, outPath];
+                FFmpegSession *session = [FFmpegKit execute:command];
+                ReturnCode *returnCode = [session getReturnCode];
+                NSFileManager *fm = [NSFileManager defaultManager];
+                [fm removeItemAtURL:videoFile error:nil];
+                [fm removeItemAtURL:audioFile error:nil];
+                if ([ReturnCode isSuccess:returnCode] && [fm fileExistsAtPath:outPath]) {
+                    ApolloSaveFileToPhotoLibrary([NSURL fileURLWithPath:outPath], YES, @"Saved Video", weakView);
+                } else {
+                    [fm removeItemAtPath:outPath error:nil];
+                    ApolloSaveShowMessage(@"Couldn’t Save", @"This video couldn’t be processed.", YES, weakView);
+                }
+            });
+        });
+    }];
+    [task resume];
+}
+
+void ApolloSaveImageURLToPhotos(NSURL *url, BOOL isGIF, UIView *sourceView) {
+    if (![url isKindOfClass:[NSURL class]]) return;
+    __weak UIView *weakView = sourceView;
+    ApolloSaveRequestAddAuthorization(^(BOOL granted) {
+        if (!granted) {
+            ApolloSaveShowMessage(@"Photos Access Needed",
+                                  @"Allow add-only access to your photo library in Settings to save media.",
+                                  YES, weakView);
+            return;
+        }
+        NSString *ext = @"gif";
+        if (!isGIF) {
+            NSString *urlExt = url.pathExtension.lowercaseString;
+            static NSSet *imageExts;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{
+                imageExts = [NSSet setWithObjects:@"jpg", @"jpeg", @"png", @"heic", @"gif", @"webp", nil];
+            });
+            ext = [imageExts containsObject:urlExt] ? urlExt : @"jpg";
+        }
+        NSString *successTitle = isGIF ? @"Saved GIF" : @"Saved Image";
+        ApolloSaveDownloadToTempFile(url, ext, YES, ^(NSURL *fileURL) {
+            if (!fileURL) {
+                ApolloSaveShowMessage(@"Couldn’t Save", @"This media couldn’t be downloaded.", YES, weakView);
+                return;
+            }
+            ApolloSaveFileToPhotoLibrary(fileURL, NO, successTitle, weakView);
+        });
+    });
+}
+
+void ApolloSaveVideoURLToPhotos(NSURL *videoURL, NSDictionary *mediaMetadata, UIView *sourceView) {
+    if (![videoURL isKindOfClass:[NSURL class]]) return;
+    __weak UIView *weakView = sourceView;
+    ApolloSaveRequestAddAuthorization(^(BOOL granted) {
+        if (!granted) {
+            ApolloSaveShowMessage(@"Photos Access Needed",
+                                  @"Allow add-only access to your photo library in Settings to save media.",
+                                  YES, weakView);
+            return;
+        }
+        NSURL *dashURL = ApolloSaveDashURLForVideo(videoURL, mediaMetadata);
+        if (dashURL) {
+            ApolloSaveRedditDashVideo(dashURL, weakView);
+            return;
+        }
+        ApolloSaveDownloadToTempFile(videoURL, @"mp4", NO, ^(NSURL *fileURL) {
+            if (!fileURL) {
+                ApolloSaveShowMessage(@"Couldn’t Save", @"This video couldn’t be downloaded.", YES, weakView);
+                return;
+            }
+            ApolloSaveFileToPhotoLibrary(fileURL, YES, @"Saved Video", weakView);
+        });
+    });
+}
 
 // MARK: - Giphy Media Metadata Fix
 
