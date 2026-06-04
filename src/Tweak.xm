@@ -974,6 +974,7 @@ static void initializeRandomSources() {
                                     UDKeyTagFilterNSFW: @YES,
                                     UDKeyTagFilterSpoiler: @YES,
                                     UDKeyTagFilterSubredditOverrides: @{},
+                                    UDKeyTagFilterKeywords: @[],
                                     UDKeyNotificationBackendURL: @"",
                                     UDKeyNotificationBackendRegistrationToken: @"",
                                     UDKeyRedditClientSecret: @""};
@@ -1098,6 +1099,19 @@ static void initializeRandomSources() {
             }
         }
         sTagFilterSubredditOverrides = [clean copy];
+    }
+    {
+        id raw = [[NSUserDefaults standardUserDefaults] objectForKey:UDKeyTagFilterKeywords];
+        NSMutableArray<NSString *> *clean = [NSMutableArray array];
+        if ([raw isKindOfClass:[NSArray class]]) {
+            for (id v in (NSArray *)raw) {
+                if (![v isKindOfClass:[NSString class]]) continue;
+                NSString *s = [(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].lowercaseString;
+                if (s.length == 0) continue;
+                if (![clean containsObject:s]) [clean addObject:s];
+            }
+        }
+        sTagFilterKeywords = [clean copy];
     }
 
     // Trim ReadPostIDs if over configured max
