@@ -71,35 +71,70 @@ static RDKLink *ApolloTagLinkFromCell(id cell) {
     return nil;
 }
 
+static BOOL ApolloTagLinkMatchesKeyword(RDKLink *link) {
+    if (!link || sTagFilterKeywords.count == 0) return NO;
+    NSMutableString *haystack = [NSMutableString string];
+    if ([(id)link respondsToSelector:@selector(title)]) {
+        @try {
+            id t = link.title;
+            if ([t isKindOfClass:[NSString class]]) [haystack appendString:(NSString *)t];
+        } @catch (__unused id e) {}
+    }
+    if ([(id)link respondsToSelector:@selector(selfText)]) {
+        @try {
+            id b = link.selfText;
+            if ([b isKindOfClass:[NSString class]]) {
+                [haystack appendString:@" "];
+                [haystack appendString:(NSString *)b];
+            }
+        } @catch (__unused id e) {}
+    }
+    if (haystack.length == 0) return NO;
+    NSString *lower = haystack.lowercaseString;
+    for (NSString *kw in sTagFilterKeywords) {
+        if (![kw isKindOfClass:[NSString class]] || kw.length == 0) continue;
+        if ([lower rangeOfString:kw].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
 // Returns @"hide", @"blur", or @"none" given a link and (optional) subreddit context.
 // Per-subreddit overrides take precedence over global settings on a per-tag basis;
 // mode is also overridable per-sub.
 static NSString *ApolloTagFilterDecisionForLink(RDKLink *link) {
     if (!sTagFilterEnabled || !link) return @"none";
-    if (![(id)link respondsToSelector:@selector(isNSFW)] && ![(id)link respondsToSelector:@selector(isSpoiler)]) return @"none";
+
+    BOOL keywordMatch = ApolloTagLinkMatchesKeyword(link);
 
     BOOL isNSFW = NO;
     BOOL isSpoiler = NO;
-    @try { isNSFW = link.isNSFW; } @catch (__unused id e) {}
-    @try { isSpoiler = link.isSpoiler; } @catch (__unused id e) {}
-    if (!isNSFW && !isSpoiler) return @"none";
-
-    NSString *sub = nil;
-    @try { sub = link.subreddit; } @catch (__unused id e) {}
-    NSString *subKey = [sub isKindOfClass:[NSString class]] ? sub.lowercaseString : nil;
-    NSDictionary *override = (subKey.length > 0) ? sTagFilterSubredditOverrides[subKey] : nil;
-
-    BOOL filterNSFW = sTagFilterNSFW;
-    BOOL filterSpoiler = sTagFilterSpoiler;
-    if ([override isKindOfClass:[NSDictionary class]]) {
-        id n = override[@"nsfw"];
-        if ([n isKindOfClass:[NSNumber class]]) filterNSFW = [(NSNumber *)n boolValue];
-        id s = override[@"spoiler"];
-        if ([s isKindOfClass:[NSNumber class]]) filterSpoiler = [(NSNumber *)s boolValue];
+    if ([(id)link respondsToSelector:@selector(isNSFW)]) {
+        @try { isNSFW = link.isNSFW; } @catch (__unused id e) {}
+    }
+    if ([(id)link respondsToSelector:@selector(isSpoiler)]) {
+        @try { isSpoiler = link.isSpoiler; } @catch (__unused id e) {}
     }
 
-    BOOL match = (isNSFW && filterNSFW) || (isSpoiler && filterSpoiler);
-    if (!match) return @"none";
+    BOOL tagMatch = NO;
+    if (isNSFW || isSpoiler) {
+        NSString *sub = nil;
+        @try { sub = link.subreddit; } @catch (__unused id e) {}
+        NSString *subKey = [sub isKindOfClass:[NSString class]] ? sub.lowercaseString : nil;
+        NSDictionary *override = (subKey.length > 0) ? sTagFilterSubredditOverrides[subKey] : nil;
+
+        BOOL filterNSFW = sTagFilterNSFW;
+        BOOL filterSpoiler = sTagFilterSpoiler;
+        if ([override isKindOfClass:[NSDictionary class]]) {
+            id n = override[@"nsfw"];
+            if ([n isKindOfClass:[NSNumber class]]) filterNSFW = [(NSNumber *)n boolValue];
+            id s = override[@"spoiler"];
+            if ([s isKindOfClass:[NSNumber class]]) filterSpoiler = [(NSNumber *)s boolValue];
+        }
+
+        tagMatch = (isNSFW && filterNSFW) || (isSpoiler && filterSpoiler);
+    }
+
+    if (!tagMatch && !keywordMatch) return @"none";
 
     // Hide mode was removed; everything filtered now blurs.
     return @"blur";
@@ -315,6 +350,9 @@ static UILabel *ApolloTagBuildPillForLink(RDKLink *link) {
         bg = [UIColor colorWithRed:0.85 green:0.10 blue:0.10 alpha:0.95];
     } else if (isSpoiler) {
         text = @"SPOILER";
+        bg = [UIColor colorWithWhite:0.35 alpha:0.95];
+    } else if (ApolloTagLinkMatchesKeyword(link)) {
+        text = @"FILTERED";
         bg = [UIColor colorWithWhite:0.35 alpha:0.95];
     } else {
         return nil;
